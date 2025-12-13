@@ -28,7 +28,7 @@ This code is rough around the edges. I don't handle any cases where a person usi
 To install, run
 
 ```
-pip3 install lcr-api-2
+pip3 install lcr-api-3
 ```
 
 ## Usage

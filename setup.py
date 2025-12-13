@@ -5,7 +5,7 @@ from setuptools import setup, find_packages
 VERSION = '0.6.3'
 PACKAGE_NAME = 'lcr_api_2'
 HERE = os.path.abspath(os.path.dirname(__file__))
-DOWNLOAD_URL = ('https://github.com/SpencerMKSmith/LCR-API-2/archive/'
+DOWNLOAD_URL = ('https://github.com/tovarj5/LCR-API-3/archive/'
                 '{}.zip'.format(VERSION))
 
 PACKAGES = find_packages(exclude=['tests', 'tests.*'])
@@ -26,11 +26,11 @@ setup(
     license='MIT License',
     download_url=DOWNLOAD_URL,
     author='Spencer Smith',
-    author_email='spencermksmith@gmail.com',
+    author_email='jacobltovar@gmail.com',
     description='An API for the LDS churches Leader and Clerk Resources (LCR),',
     long_description=long_description,
     long_description_content_type='text/markdown',
-    url='https://github.com/SpencerMKSmith/LCR-API-2',
+    url='https://github.com/tovarj5/LCR-API-3',
     packages=PACKAGES,
     include_package_data=True,
     zip_safe=False,
