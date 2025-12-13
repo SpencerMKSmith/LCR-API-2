@@ -2,8 +2,8 @@
 import os
 from setuptools import setup, find_packages
 
-VERSION = 'v0.5.9'
-PACKAGE_NAME = 'lcr-api-3'
+VERSION = '0.6.3'
+PACKAGE_NAME = 'lcr_api_2'
 HERE = os.path.abspath(os.path.dirname(__file__))
 DOWNLOAD_URL = ('https://github.com/tovarj5/LCR-API-3/archive/'
                 '{}.zip'.format(VERSION))
@@ -11,7 +11,9 @@ DOWNLOAD_URL = ('https://github.com/tovarj5/LCR-API-3/archive/'
 PACKAGES = find_packages(exclude=['tests', 'tests.*'])
 
 REQUIRES = [
-    'requests>=2,<3',
+    "requests>=2,<3",
+    "selenium>=4.0,<5",
+    "webdriver_manager>=3.0,<4",
 ]
 
 here = os.path.abspath(os.path.dirname(__file__))
