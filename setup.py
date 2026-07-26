@@ -2,7 +2,7 @@
 import os
 from setuptools import setup, find_packages
 
-VERSION = '0.6.3'
+VERSION = '0.9.0'
 PACKAGE_NAME = 'lcr_api_2'
 HERE = os.path.abspath(os.path.dirname(__file__))
 DOWNLOAD_URL = ('https://github.com/SpencerMKSmith/LCR-API-2/archive/'
@@ -12,8 +12,7 @@ PACKAGES = find_packages(exclude=['tests', 'tests.*'])
 
 REQUIRES = [
     "requests>=2,<3",
-    "selenium>=4.0,<5",
-    "webdriver_manager>=3.0,<4",
+    "selenium>=4.11,<5",  # 4.11+ ships Selenium Manager; webdriver_manager no longer used
 ]
 
 here = os.path.abspath(os.path.dirname(__file__))
