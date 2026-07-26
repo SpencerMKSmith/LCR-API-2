@@ -30,19 +30,22 @@ class InvalidCredentialsError(Exception):
     pass
 
 
-def _parse_rsc_members(body):
+def _parse_rsc_object(body, marker, key):
     """
-    Extract the members array from a React Server Components stream body.
+    Extract a JSON object embedded in a React Server Components stream body.
 
-    The /mlt/ member-list server action embeds the roster as a JSON object
-    `{"members":[...], ...}` inside one RSC row. Locate that object by its
-    marker and brace-match to its close, then json.loads it. Returns a list
-    (empty if the marker is not present in this body).
+    /mlt/ server actions embed report data as a JSON object inside one RSC row,
+    e.g. `{"members":[...]}` or `"listOfPersons":{...}`. Locate the object by
+    ``marker`` (parsing begins at the last ``{`` in the marker), brace-match to
+    its close, and json.loads it.
+
+    If ``key`` is given, return ``obj[key]`` (empty list when absent); otherwise
+    return the whole object (None when absent/unparseable).
     """
-    marker = '{"members":['
-    start = body.find(marker)
-    if start == -1:
-        return []
+    idx = body.find(marker)
+    if idx == -1:
+        return [] if key else None
+    start = idx + marker.rindex('{')
     depth = 0
     for i in range(start, len(body)):
         char = body[i]
@@ -52,10 +55,11 @@ def _parse_rsc_members(body):
             depth -= 1
             if depth == 0:
                 try:
-                    return json.loads(body[start:i + 1]).get("members", [])
+                    obj = json.loads(body[start:i + 1])
                 except ValueError:
-                    return []
-    return []
+                    return [] if key else None
+                return obj.get(key, []) if key else obj
+    return [] if key else None
 
 
 def get_chromedriver_path():
@@ -262,45 +266,66 @@ class API:
         is always current (self-healing across Church front-end redeploys).
         """
         _LOGGER.info("Getting member list")
-        return self._capture_rsc_members(f"https://{LCR_DOMAIN}/mlt/records/member-list?lang=eng")
+        body = self._capture_rsc(f"https://{LCR_DOMAIN}/mlt/records/member-list?lang=eng")
+        members = _parse_rsc_object(body, '{"members":[', "members")
+        if not members:
+            raise RuntimeError(
+                "Could not parse member-list RSC response. The /mlt/ page "
+                "layout or server-action format may have changed."
+            )
+        _LOGGER.info("Parsed %d members from member-list RSC stream", len(members))
+        return members
 
-    def _capture_rsc_members(self, url, settle_seconds=12):
-        """Navigate to an /mlt/ report page and parse its RSC members array."""
+    def members_with_callings_list(self):
+        """
+        Return the members-with-callings report.
+
+        Like member_list, this report moved to the /mlt/ Next.js app and is only
+        available as an RSC stream (the old /api/report/members-with-callings
+        now 404s). Returns the parsed ``listOfPersons`` object, which has two
+        keys: ``membersWithCallings`` and ``membersWithoutCallings``. Each is a
+        dict keyed by display name; every person carries a ``uuid`` (joins to
+        member_list uuids) and, for those with callings, a ``callings`` dict
+        keyed by calling name (with ``organization``, ``setApartDate``, etc.).
+        """
+        _LOGGER.info("Getting members with callings")
+        body = self._capture_rsc(f"https://{LCR_DOMAIN}/mlt/report/member-callings?lang=eng")
+        list_of_persons = _parse_rsc_object(body, '"listOfPersons":{', None)
+        if not list_of_persons:
+            raise RuntimeError(
+                "Could not parse member-callings RSC response. The /mlt/ page "
+                "layout or server-action format may have changed."
+            )
+        return list_of_persons
+
+    def _capture_rsc(self, url, settle_seconds=14):
+        """
+        Navigate to an /mlt/ report page and return the largest text/x-component
+        (React Server Components) response body captured via CDP. The largest
+        such body is the data payload (smaller ones are nav/chrome).
+        """
         self.driver.get(url)
         time.sleep(settle_seconds)  # let the server action complete
 
-        candidates = []  # (requestId, url)
+        best_body = ""
         for entry in self.driver.get_log("performance"):
             try:
                 msg = json.loads(entry["message"])["message"]
             except Exception:
                 continue
-            if msg.get("method") == "Network.responseReceived":
-                params = msg.get("params", {})
-                response = params.get("response", {})
-                if "x-component" in (response.get("mimeType") or "") \
-                        and "member-list" in response.get("url", ""):
-                    candidates.append(params.get("requestId"))
-
-        best = []
-        for request_id in candidates:
-            try:
-                body = self.driver.execute_cdp_cmd(
-                    "Network.getResponseBody", {"requestId": request_id}
-                ).get("body", "")
-            except Exception:
+            if msg.get("method") != "Network.responseReceived":
                 continue
-            members = _parse_rsc_members(body)
-            if len(members) > len(best):
-                best = members
-
-        if not best:
-            raise RuntimeError(
-                "Could not capture member-list RSC response. The /mlt/ page "
-                "layout or server-action format may have changed."
-            )
-        _LOGGER.info("Parsed %d members from member-list RSC stream", len(best))
-        return best
+            params = msg.get("params", {})
+            if "x-component" in (params.get("response", {}).get("mimeType") or ""):
+                try:
+                    body = self.driver.execute_cdp_cmd(
+                        "Network.getResponseBody", {"requestId": params.get("requestId")}
+                    ).get("body", "")
+                except Exception:
+                    continue
+                if len(body) > len(best_body):
+                    best_body = body
+        return best_body
 
 
     def individual_photo(self, member_id):
@@ -320,15 +345,6 @@ class API:
     def callings(self):
         _LOGGER.info("Getting callings for all organizations")
         request = {'url': 'https://{}/api/orgs/sub-orgs-with-callings'.format(LCR_DOMAIN),
-                   'params': {'lang': 'eng'}}
-
-        result = self._make_request(request)
-        return result.json()
-
-
-    def members_with_callings_list(self):
-        _LOGGER.info("Getting callings for all organizations")
-        request = {'url': 'https://{}/api/report/members-with-callings'.format(LCR_DOMAIN),
                    'params': {'lang': 'eng'}}
 
         result = self._make_request(request)
@@ -362,26 +378,24 @@ class API:
 
     def recommend_status(self):
         """
-        Obtain member information on recommend status
+        Obtain member information on recommend status.
+
+        The old /api/recommend/recommend-status endpoint was retired (now 404s).
+        This now delegates to temple_recommend() and returns its ``reportData``
+        list (records keyed by ``personUuid``, which joins to member_list uuids).
         """
         _LOGGER.info("Getting recommend status")
-        request = {
-                'url': 'https://{}/api/recommend/recommend-status'.format(LCR_DOMAIN),
-                'params': {
-                    'lang': 'eng',
-                    'unitNumber': self.unit_number
-                    }
-                }
-        result = self._make_request(request)
-        return result.json()
+        return self.temple_recommend().get("reportData", [])
 
 
     def temple_recommend(self):
         """
-        Obtain member information on temple recommend status
+        Obtain member information on temple recommend status.
 
-        NOTE: This is replacing the above "recommend_status" which now appears to exclude
-              youth recommend status.
+        Returns the full report dict. The member records live under
+        ``reportData`` (a list); each record has ``personUuid`` (joins to
+        member_list uuids), ``statusDisplay``/``statusExtended``, ``typeDisplay``,
+        and expiration fields.
         """
         _LOGGER.info("Getting temple recommend status")
         request = {
@@ -396,8 +410,9 @@ class API:
 
 
 class MemberData():
-    def __init__(self, legacyMemberId, fullName, sex, birthdate, callings, recommendStatus):
-        self.legacyMemberId = legacyMemberId
+    # memberId holds the member uuid as of the /mlt/ migration (was legacyCmisId).
+    def __init__(self, memberId, fullName, sex, birthdate, callings, recommendStatus):
+        self.memberId = memberId
         self.fullName = fullName
         self.sex = sex
         self.birthdate = birthdate
@@ -405,4 +420,4 @@ class MemberData():
         self.recommendStatus = recommendStatus
 
     def __iter__(self):
-        return iter([self.legacyMemberId, self.fullName, self.sex, self.birthdate, self.callings, self.recommendStatus])
+        return iter([self.memberId, self.fullName, self.sex, self.birthdate, self.callings, self.recommendStatus])
