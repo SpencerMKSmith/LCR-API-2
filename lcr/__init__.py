@@ -266,8 +266,11 @@ class API:
         is always current (self-healing across Church front-end redeploys).
         """
         _LOGGER.info("Getting member list")
-        body = self._capture_rsc(f"https://{LCR_DOMAIN}/mlt/records/member-list?lang=eng")
-        members = _parse_rsc_object(body, '{"members":[', "members")
+        marker = '{"members":['
+        body = self._capture_rsc(
+            f"https://{LCR_DOMAIN}/mlt/records/member-list?lang=eng", marker=marker
+        )
+        members = _parse_rsc_object(body, marker, "members")
         if not members:
             raise RuntimeError(
                 "Could not parse member-list RSC response. The /mlt/ page "
@@ -289,8 +292,11 @@ class API:
         keyed by calling name (with ``organization``, ``setApartDate``, etc.).
         """
         _LOGGER.info("Getting members with callings")
-        body = self._capture_rsc(f"https://{LCR_DOMAIN}/mlt/report/member-callings?lang=eng")
-        list_of_persons = _parse_rsc_object(body, '"listOfPersons":{', None)
+        marker = '"listOfPersons":{'
+        body = self._capture_rsc(
+            f"https://{LCR_DOMAIN}/mlt/report/member-callings?lang=eng", marker=marker
+        )
+        list_of_persons = _parse_rsc_object(body, marker, None)
         if not list_of_persons:
             raise RuntimeError(
                 "Could not parse member-callings RSC response. The /mlt/ page "
@@ -298,33 +304,95 @@ class API:
             )
         return list_of_persons
 
-    def _capture_rsc(self, url, settle_seconds=14):
+    def _capture_rsc(self, url, marker=None, settle_seconds=4, max_seconds=90, poll_interval=2):
         """
-        Navigate to an /mlt/ report page and return the largest text/x-component
-        (React Server Components) response body captured via CDP. The largest
-        such body is the data payload (smaller ones are nav/chrome).
+        Navigate to an /mlt/ report page and return the text/x-component (React
+        Server Components) response body that holds the report data, captured via
+        the Chrome DevTools Protocol.
+
+        A single page fires several x-component responses: small ones for nav /
+        layout chrome plus the (often ~1MB+) data payload. On a slow or
+        CPU-constrained host (e.g. AWS Lambda, where headless Chrome gets far
+        fewer vCPUs than a laptop) the small bodies finish first while the big
+        data stream is still loading -- and CDP ``getResponseBody`` returns
+        nothing for a response until it has fully loaded. Selecting "largest body
+        so far" therefore races: it can lock onto a finished chrome body before
+        the data stream is retrievable.
+
+        To avoid that race, poll the CDP performance log and re-fetch bodies each
+        cycle (``get_log`` drains its buffer, so request ids are accumulated
+        across polls). When ``marker`` is given, return as soon as a body
+        containing it is retrievable -- that is the data payload, and its
+        presence is a definitive completion signal. Absent a marker match, keep
+        polling until the largest body is stable across two polls, then return it
+        (or the best seen once ``max_seconds`` elapses).
         """
         self.driver.get(url)
-        time.sleep(settle_seconds)  # let the server action complete
+        time.sleep(settle_seconds)  # initial grace before the first poll
 
+        seen_request_ids = set()
         best_body = ""
-        for entry in self.driver.get_log("performance"):
-            try:
-                msg = json.loads(entry["message"])["message"]
-            except Exception:
-                continue
-            if msg.get("method") != "Network.responseReceived":
-                continue
-            params = msg.get("params", {})
-            if "x-component" in (params.get("response", {}).get("mimeType") or ""):
+        stable_polls = 0
+        waited = settle_seconds
+        while True:
+            # Drain new performance-log entries; remember x-component responses.
+            for entry in self.driver.get_log("performance"):
+                try:
+                    msg = json.loads(entry["message"])["message"]
+                except Exception:
+                    continue
+                if msg.get("method") != "Network.responseReceived":
+                    continue
+                params = msg.get("params", {})
+                if "x-component" in (params.get("response", {}).get("mimeType") or ""):
+                    rid = params.get("requestId")
+                    if rid:
+                        seen_request_ids.add(rid)
+
+            # Re-fetch the body for every x-component response seen so far; a
+            # stream only becomes retrievable once it has finished loading.
+            prev_best = len(best_body)
+            marker_body = None
+            for rid in seen_request_ids:
                 try:
                     body = self.driver.execute_cdp_cmd(
-                        "Network.getResponseBody", {"requestId": params.get("requestId")}
+                        "Network.getResponseBody", {"requestId": rid}
                     ).get("body", "")
                 except Exception:
                     continue
+                if marker and marker in body:
+                    marker_body = body  # the data payload has fully loaded
                 if len(body) > len(best_body):
                     best_body = body
+
+            # Definitive hit: the body we actually need is present.
+            if marker_body is not None:
+                _LOGGER.info(
+                    "RSC capture for %s: found marker in a %d-byte body after ~%ds "
+                    "(%d x-component response(s) seen)",
+                    url, len(marker_body), waited, len(seen_request_ids),
+                )
+                return marker_body
+
+            if len(best_body) > prev_best:
+                stable_polls = 0        # payload still growing
+            elif best_body:
+                stable_polls += 1       # non-empty and no longer growing
+
+            # Without a marker, stop when the largest body settles. With a marker
+            # still unmatched, keep polling until the time ceiling (the data
+            # stream may simply not have finished yet).
+            if waited >= max_seconds or (marker is None and stable_polls >= 2):
+                break
+
+            time.sleep(poll_interval)
+            waited += poll_interval
+
+        _LOGGER.info(
+            "RSC capture for %s: no marker match; returning largest of %d "
+            "x-component response(s), %d bytes, waited ~%ds",
+            url, len(seen_request_ids), len(best_body), waited,
+        )
         return best_body
 
 
