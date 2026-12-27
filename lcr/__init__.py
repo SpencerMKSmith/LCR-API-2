@@ -231,14 +231,16 @@ class API:
         verify_password_button = self.driver.find_element(By.ID, "button-primary")
         verify_password_button.click()
 
-        # Wait until the page is loaded
+        # Wait for the OAuth round-trip to finish, i.e. the browser is redirected
+        # off the identity provider (id.churchofjesuschrist.org) back onto LCR.
+        # The old dashboard marker (platform-header.PFshowHeader) was removed in a
+        # redesign; this URL signal is language- and layout-independent.
         WebDriverWait(self.driver, TIMEOUT).until(
-                ec.presence_of_element_located(
-                    (By.CSS_SELECTOR, "platform-header.PFshowHeader")
-                    )
+                lambda drv: drv.current_url.startswith(f"https://{LCR_DOMAIN}")
+                and "id.churchofjesuschrist.org" not in drv.current_url
                 )
-        
-        time.sleep(5) # Unable to find a better item above to wait on, but the above still needs some of the page to load.
+
+        time.sleep(5)  # let the landing page settle so all auth cookies are set
 
         _LOGGER.info("Successfully logged in, getting cookies")
 
