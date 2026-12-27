@@ -62,6 +62,47 @@ def _parse_rsc_object(body, marker, key):
     return [] if key else None
 
 
+def _parse_rsc_array(body, marker='[{"uuid"'):
+    """
+    Extract a JSON array embedded in a React Server Components stream body.
+
+    Some /mlt/ server actions (e.g. members-moved-out) return the report as a
+    bare JSON array in an RSC row, e.g. ``1:[{"uuid":...},...]``. Locate the
+    array by ``marker`` (parsing begins at the ``[`` in the marker), bracket-
+    match to its close (ignoring brackets inside strings), and json.loads it.
+    Returns ``[]`` when the marker is absent or the slice will not parse.
+    """
+    idx = body.find(marker)
+    if idx == -1:
+        return []
+    start = idx + marker.index('[')
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(body)):
+        char = body[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif char == '\\':
+                esc = True
+            elif char == '"':
+                in_str = False
+            continue
+        if char == '"':
+            in_str = True
+        elif char == '[':
+            depth += 1
+        elif char == ']':
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(body[start:i + 1])
+                except ValueError:
+                    return []
+    return []
+
+
 def get_chromedriver_path():
     """
     Resolve the chromedriver binary.
@@ -239,15 +280,104 @@ class API:
         return result.json()
 
 
-    def members_moved_out(self, months):
-        _LOGGER.info("Getting members moved out")
-        request = {'url': 'https://{}/api/report/members-moved-out/unit/{}/{}'.format(LCR_DOMAIN,
-                                                                                                   self.unit_number,
-                                                                                                   months),
-                   'params': {'lang': 'eng'}}
+    def members_moved_out(self, months=12):
+        """
+        Return the members-moved-out report (default: trailing 12 months).
 
-        result = self._make_request(request)
-        return result.json()
+        Like member_list, this report moved to the /mlt/ Next.js app and is only
+        served as a React Server Components (RSC) stream via a server action --
+        the old /api/report/members-moved-out/unit/... REST endpoint now 404s.
+
+        This drives the already-authenticated browser to the report page, reads
+        the build-specific server-action id the page itself fired (so it self-
+        heals across Church front-end redeploys -- no hard-coded hash), re-
+        invokes that action in-page with the requested month range, and parses
+        the embedded members array out of the RSC payload.
+
+        Each record carries: ``name`` ("Last, First"), ``uuid``, ``movedOutDate``
+        / ``movedOutDateDisplay``, ``newUnitName`` / ``newUnitNumber``,
+        ``birthDate`` and ``membershipStatus``.
+        """
+        _LOGGER.info("Getting members moved out (%s months)", months)
+        url = f"https://{LCR_DOMAIN}/mlt/report/members-moved-out?lang=eng"
+        self.driver.get(url)
+        time.sleep(4)  # let the page fire its own server action
+
+        action_id = self._find_server_action_id("members-moved-out")
+        if not action_id:
+            raise RuntimeError(
+                "Could not find the members-moved-out server-action id. The "
+                "/mlt/ page layout or server-action wiring may have changed."
+            )
+
+        body = self._invoke_server_action(
+            url, action_id, [self.unit_number, str(months), "eng"]
+        )
+        members = _parse_rsc_array(body, '[{"uuid"')
+        _LOGGER.info(
+            "Parsed %d members-moved-out record(s) from RSC stream", len(members)
+        )
+        return members
+
+    def _find_server_action_id(self, path_fragment, max_seconds=30, poll_interval=2):
+        """
+        Read the build-specific Next.js server-action id (the ``next-action``
+        request header) that the current page fired for a request whose URL
+        contains ``path_fragment``. Captured from the CDP performance log, which
+        the driver enables via ``goog:loggingPrefs``. Returns None if not seen
+        within ``max_seconds``.
+        """
+        waited = 0
+        while True:
+            for entry in self.driver.get_log("performance"):
+                try:
+                    msg = json.loads(entry["message"])["message"]
+                except Exception:
+                    continue
+                if msg.get("method") != "Network.requestWillBeSent":
+                    continue
+                req = msg.get("params", {}).get("request", {})
+                if path_fragment not in (req.get("url") or ""):
+                    continue
+                for name, value in (req.get("headers") or {}).items():
+                    if name.lower() == "next-action" and value:
+                        return value
+            if waited >= max_seconds:
+                return None
+            time.sleep(poll_interval)
+            waited += poll_interval
+
+    def _invoke_server_action(self, url, action_id, args):
+        """
+        Invoke a Next.js server action from within the authenticated page using
+        an in-browser ``fetch`` (so same-origin cookies and Akamai bot cookies
+        are sent automatically) and return the raw text/x-component body.
+        ``args`` is the server action's positional argument list.
+        """
+        script = """
+            const [url, actionId, body, done] = arguments;
+            fetch(url, {
+                method: 'POST',
+                headers: {
+                    'accept': 'text/x-component',
+                    'content-type': 'text/plain;charset=UTF-8',
+                    'next-action': actionId
+                },
+                body: body,
+                credentials: 'include'
+            }).then(r => r.text())
+              .then(t => done(t))
+              .catch(e => done('ERR:' + e));
+        """
+        self.driver.set_script_timeout(60)
+        result = self.driver.execute_async_script(
+            script, url, action_id, json.dumps(args)
+        )
+        if isinstance(result, str) and result.startswith("ERR:"):
+            raise RuntimeError(
+                "members-moved-out server action failed: " + result[4:]
+            )
+        return result or ""
 
 
     def member_list(self):
