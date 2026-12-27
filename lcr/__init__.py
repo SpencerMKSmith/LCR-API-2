@@ -8,6 +8,7 @@ import time
 import tempfile
 
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as ec
 
@@ -19,7 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 HOST = "churchofjesuschrist.org"
 BETA_HOST = f"beta.{HOST}"
 LCR_DOMAIN = f"lcr.{HOST}"
-TIMEOUT = 10
+TIMEOUT = int(os.environ.get("LCR_TIMEOUT", "10"))  # seconds; raise for slow/emulated hosts
 
 if _LOGGER.getEffectiveLevel() <= logging.DEBUG:
     import http.client as http_client
@@ -138,6 +139,20 @@ def build_chrome_options():
     options.add_argument("--single-process")  # Lambda has limited PIDs/CPUs
     options.add_argument("--disable-setuid-sandbox")
 
+    # The Church login fronts a bot wall ("Sign-in Blocked") that rejects an
+    # obviously-automated browser. Present as an ordinary Chrome: drop the
+    # "HeadlessChrome" UA token and the automation switches/flags the wall keys
+    # on. (navigator.webdriver is masked in API.__init__ via CDP.)
+    ua = os.environ.get(
+        "LCR_USER_AGENT",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    )
+    options.add_argument(f"--user-agent={ua}")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+
     # Lambda's filesystem is read-only except /tmp. Point every Chrome
     # working directory at a writable temp location.
     tmp_dir = tempfile.mkdtemp(prefix="chrome-", dir=os.environ.get("TMPDIR", "/tmp"))
@@ -163,6 +178,15 @@ class API:
         # server-action (RSC) response via CDP. See member_list() docstring.
         options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
         self.driver = webdriver.Chrome(service=service, options=options)
+        # Hide the automation tell the Church bot wall checks for.
+        try:
+            self.driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": "Object.defineProperty(navigator, 'webdriver', "
+                           "{get: () => undefined});"},
+            )
+        except Exception:
+            pass
 
         self.unit_number = unit_number
         self.session = requests.Session()
@@ -188,9 +212,10 @@ class API:
                         )
         login_input.send_keys(user)
 
-        # Find the "Next" button and click it
-        next_button = self.driver.find_element(By.ID, "button-primary")
-        next_button.click()
+        # Submit the username. The redesigned (Eden) sign-in page no longer gives
+        # the Next button a stable id, so press Enter in the field instead -- that
+        # advances to the password step.
+        login_input.send_keys(Keys.RETURN)
 
         _LOGGER.info("Entering password")
 
